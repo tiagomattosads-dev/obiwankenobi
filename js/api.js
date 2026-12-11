@@ -3,6 +3,37 @@
 // ============================================================================
 const clienteSupabase = window.supabase.createClient(CONFIG.SUPABASE_URL, CONFIG.SUPABASE_ANON_KEY);
 
+// Projeção JSONB ultraleve: extrai apenas os campos táticos da ficha no Postgres,
+// evitando trafegar fotos Base64 (photoUrl / inventory.imageUrl) e reduzindo ~99% do Egress!
+const LIGHT_CHARACTER_FIELDS =
+    "id, user_id, name:data->>name, entityType:data->>entityType, species:data->>species, career:data->>career, role:data->>role, hullType:data->>hullType, wounds:data->wounds, strain:data->strain, hullTrauma:data->hullTrauma, systemStrain:data->systemStrain, credits:data->credits";
+
+function normalizarEntidadeLeve(row) {
+    if (!row) return null;
+    if (row.data && typeof row.data === "object") return row.data;
+    const rawCredits = row.credits;
+    const parsedCredits =
+        typeof rawCredits === "number"
+            ? rawCredits
+            : rawCredits !== null && rawCredits !== undefined && rawCredits !== "" && !Number.isNaN(Number(rawCredits))
+            ? Number(rawCredits)
+            : undefined;
+    return {
+        id: row.id,
+        name: row.name || "Operativo",
+        entityType: row.entityType || "pc",
+        species: row.species || "",
+        career: row.career || "",
+        role: row.role || "",
+        hullType: row.hullType || "",
+        wounds: row.wounds || undefined,
+        strain: row.strain || undefined,
+        hullTrauma: row.hullTrauma || undefined,
+        systemStrain: row.systemStrain || undefined,
+        ...(parsedCredits !== undefined ? { credits: parsedCredits } : {})
+    };
+}
+
 // Helpers de Pin Local para Convidados (não afeta o pin do Dono da Mesa no banco!)
 function obterPinsLocaisConvidado(userId) {
     if (!userId) return {};
@@ -241,17 +272,17 @@ const API = {
 
             const { data: ownChars } = await clienteSupabase
                 .from("characters")
-                .select("id, data")
+                .select("id, entityType:data->>entityType")
                 .eq("user_id", userId);
 
             if (!targetCharId && Array.isArray(ownChars) && ownChars.length > 0) {
-                const firstPc = ownChars.find((c) => !c.data?.entityType || c.data?.entityType === "pc") || ownChars[0];
+                const firstPc = ownChars.find((c) => !c.entityType || c.entityType === "pc") || ownChars[0];
                 targetCharId = firstPc?.id || null;
-                targetRole = firstPc?.data?.entityType === "ship" ? "ship" : firstPc?.data?.entityType === "npc" ? "npc_active" : "party";
+                targetRole = firstPc?.entityType === "ship" ? "ship" : firstPc?.entityType === "npc" ? "npc_active" : "party";
             } else if (targetCharId && Array.isArray(ownChars)) {
                 const found = ownChars.find((c) => c.id === targetCharId);
                 if (found) {
-                    targetRole = found.data?.entityType === "ship" ? "ship" : found.data?.entityType === "npc" ? "npc_active" : "party";
+                    targetRole = found.entityType === "ship" ? "ship" : found.entityType === "npc" ? "npc_active" : "party";
                 }
             }
 
@@ -327,17 +358,17 @@ const API = {
             try {
                 const { data: chars } = await clienteSupabase
                     .from("characters")
-                    .select("id, data")
+                    .select("id, entityType:data->>entityType")
                     .eq("user_id", userData.user.id);
 
                 if (Array.isArray(chars) && chars.length > 0) {
-                    const firstPc = chars.find((c) => !c.data?.entityType || c.data?.entityType === "pc") || chars[0];
+                    const firstPc = chars.find((c) => !c.entityType || c.entityType === "pc") || chars[0];
                     if (firstPc) {
                         await clienteSupabase.from("campaign_characters").insert({
                             campaign_id: data.id,
                             character_id: firstPc.id,
                             added_by_user_id: userData.user.id,
-                            role: firstPc.data?.entityType === "ship" ? "ship" : firstPc.data?.entityType === "npc" ? "npc_active" : "party",
+                            role: firstPc.entityType === "ship" ? "ship" : firstPc.entityType === "npc" ? "npc_active" : "party",
                             active_in_scene: true
                         });
                     }
@@ -536,26 +567,32 @@ const API = {
     // MENSAGENS & ACTION CARDS (public.messages + public.pending_actions)
     // ==========================================
 
-    // 8. Puxar Mensagens + Action Cards da Campanha
-    async obterMensagens(conversaId) {
+    // 8. Puxar Mensagens + Action Cards da Campanha (otimizado: últimas 80 mensagens + colunas essenciais)
+    async obterMensagens(conversaId, opcoes = {}) {
         try {
-            const [{ data: msgs, error: msgErr }, { data: actions }] = await Promise.all([
+            const limite = Math.max(20, Math.min(200, Number(opcoes.limit || 80)));
+            const [{ data: msgsDesc, error: msgErr }, { data: actionsDesc }] = await Promise.all([
                 clienteSupabase
                     .from("messages")
-                    .select("*")
+                    .select("id, campaign_id, autor, conteudo, metadata, created_at")
                     .eq("campaign_id", conversaId)
-                    .order("created_at", { ascending: true }),
+                    .order("created_at", { ascending: false })
+                    .limit(limite),
                 clienteSupabase
                     .from("pending_actions")
-                    .select("*")
+                    .select("id, campaign_id, message_id, target_character_id, action_type, title, description, payload, status, created_at")
                     .eq("campaign_id", conversaId)
-                    .order("created_at", { ascending: true })
+                    .order("created_at", { ascending: false })
+                    .limit(limite)
             ]);
 
             if (msgErr) throw msgErr;
 
+            const msgs = (msgsDesc || []).slice().reverse();
+            const actions = (actionsDesc || []).slice().reverse();
+
             const actionsByMsgId = new Map();
-            (actions || []).forEach((act) => {
+            actions.forEach((act) => {
                 if (!act.message_id) return;
                 if (!actionsByMsgId.has(act.message_id)) {
                     actionsByMsgId.set(act.message_id, []);
@@ -563,7 +600,7 @@ const API = {
                 actionsByMsgId.get(act.message_id).push(act);
             });
 
-            const enriched = (msgs || []).map((m) => ({
+            const enriched = msgs.map((m) => ({
                 ...m,
                 conversa_id: m.campaign_id,
                 actionCards: actionsByMsgId.get(m.id) || m.metadata?.actionCards || [],
@@ -605,25 +642,31 @@ const API = {
     // FICHAS VINCULADAS DO DATAPAD (Solo & Dupla c/ Nayla)
     // ==========================================
 
-    async obterFichasDaCampanha(conversaId) {
+    async obterFichasDaCampanha(conversaId, opcoes = {}) {
         try {
-            const { data: userData } = await clienteSupabase.auth.getUser();
-            const currentUserId = userData?.user?.id;
+            const incluirMinhasFichas = Boolean(opcoes.incluirMinhasFichas);
+            const { data: sessionData } = await clienteSupabase.auth.getSession();
+            const currentUserId = sessionData?.session?.user?.id || null;
 
             const [{ data: linked, error: linkErr }, { data: ownChars }] = await Promise.all([
                 clienteSupabase
                     .from("campaign_characters")
-                    .select("id, campaign_id, character_id, added_by_user_id, role, active_in_scene, characters(id, user_id, data)")
+                    .select(
+                        `id, campaign_id, character_id, added_by_user_id, role, active_in_scene, characters(${LIGHT_CHARACTER_FIELDS})`
+                    )
                     .eq("campaign_id", conversaId),
-                currentUserId
-                    ? clienteSupabase.from("characters").select("id, user_id, data").eq("user_id", currentUserId)
+                incluirMinhasFichas && currentUserId
+                    ? clienteSupabase
+                          .from("characters")
+                          .select(LIGHT_CHARACTER_FIELDS)
+                          .eq("user_id", currentUserId)
                     : Promise.resolve({ data: [] })
             ]);
 
             if (linkErr) throw linkErr;
 
             const fichasVinculadas = (linked || [])
-                .filter((row) => row.characters?.data)
+                .filter((row) => row.characters)
                 .map((row) => ({
                     linkId: row.id,
                     characterId: row.character_id,
@@ -631,14 +674,14 @@ const API = {
                     isOwnCharacter: row.characters.user_id === currentUserId,
                     role: row.role,
                     activeInScene: row.active_in_scene,
-                    entity: row.characters.data
+                    entity: normalizarEntidadeLeve(row.characters)
                 }));
 
             const minhasFichas = (ownChars || [])
-                .filter((row) => row.data)
+                .filter(Boolean)
                 .map((row) => ({
                     characterId: row.id,
-                    entity: row.data
+                    entity: normalizarEntidadeLeve(row)
                 }));
 
             return {

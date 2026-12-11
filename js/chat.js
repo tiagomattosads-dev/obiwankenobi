@@ -1051,11 +1051,10 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 const { data: chars } = await API.clienteSupabase
                     .from('characters')
-                    .select('data')
+                    .select('id, name:data->>name, entityType:data->>entityType')
                     .eq('user_id', user.id);
 
                 const firstPc = (chars || [])
-                    .map((r) => r.data)
                     .find((d) => d && (!d.entityType || d.entityType === 'pc') && d.name && d.name !== 'Novo Personagem');
 
                 if (firstPc?.name) {
@@ -1296,7 +1295,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const [campRes, fichasRes] = await Promise.all([
             API.obterCampanhaPorId(conversaAtualId),
-            API.obterFichasDaCampanha(conversaAtualId)
+            API.obterFichasDaCampanha(conversaAtualId, { incluirMinhasFichas: false })
         ]);
 
         if (campRes.sucesso && campRes.dados) {
@@ -1424,13 +1423,30 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    let barraTaticaDebounceTimer = null;
+    const agendarAtualizacaoBarraTatica = () => {
+        if (!conversaAtualId) return;
+        if (barraTaticaDebounceTimer) clearTimeout(barraTaticaDebounceTimer);
+        barraTaticaDebounceTimer = setTimeout(() => {
+            barraTaticaDebounceTimer = null;
+            if (conversaAtualId) atualizarBarraTatica();
+        }, 900);
+    };
+
     API.clienteSupabase
         .channel('kenobi-live-sheets')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'characters' }, () => {
-            if (conversaAtualId) atualizarBarraTatica();
+        .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'characters' }, (payload) => {
+            if (!conversaAtualId) return;
+            const changedId = payload?.new?.id;
+            const isLinkedHere =
+                !changedId ||
+                (fichasAtivasEmCenaCache || []).some((f) => f.characterId === changedId);
+            if (isLinkedHere) agendarAtualizacaoBarraTatica();
         })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'campaign_characters' }, () => {
-            if (conversaAtualId) atualizarBarraTatica();
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'campaign_characters' }, (payload) => {
+            if (!conversaAtualId) return;
+            const campId = payload?.new?.campaign_id || payload?.old?.campaign_id;
+            if (!campId || campId === conversaAtualId) agendarAtualizacaoBarraTatica();
         })
         .subscribe();
 
@@ -2241,7 +2257,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 const { data: userData } = await API.clienteSupabase.auth.getUser();
                 const uid = userData?.user?.id;
                 const { data: chars } = uid
-                    ? await API.clienteSupabase.from('characters').select('id, data').eq('user_id', uid)
+                    ? await API.clienteSupabase
+                          .from('characters')
+                          .select('id, name:data->>name, entityType:data->>entityType')
+                          .eq('user_id', uid)
                     : { data: [] };
 
                 if (!chars || chars.length === 0) {
@@ -2250,14 +2269,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else {
                     joinCampaignCharSelect.innerHTML = chars
                         .map((c) => {
-                            const ent = c.data || {};
                             const t =
-                                ent.entityType === 'ship'
+                                c.entityType === 'ship'
                                     ? 'Nave'
-                                    : ent.entityType === 'npc'
+                                    : c.entityType === 'npc'
                                     ? 'NPC'
                                     : 'Operativo';
-                            return `<option value="${c.id}">${ent.name || 'Sem Nome'} (${t})</option>`;
+                            return `<option value="${c.id}">${c.name || 'Sem Nome'} (${t})</option>`;
                         })
                         .join('');
                 }
@@ -2352,7 +2370,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sheetsModal.classList.add('show');
         sheetsModalList.innerHTML = '<p class="obiModalSubtitle">Sincronizando fichas com o Nocturne Datapad...</p>';
 
-        const res = await API.obterFichasDaCampanha(conversaAtualId);
+        const res = await API.obterFichasDaCampanha(conversaAtualId, { incluirMinhasFichas: true });
         const idsVinculados = new Set((res.vinculadas || []).map((v) => v.characterId));
 
         sheetsModalList.innerHTML = '';
